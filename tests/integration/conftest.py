@@ -69,3 +69,19 @@ def migrated_db(alembic_config: AlembicConfig) -> AlembicConfig:
     run_alembic_on_verified_connection(
         alembic_config, lambda: command.upgrade(alembic_config, "head"))
     return alembic_config
+
+
+@pytest.fixture()
+def clean_db(migrated_db):
+    """Empty job tables before the test — in the test database only (verified
+    by name on this very connection).  Test files that want it on every test
+    wrap it in a local autouse fixture."""
+    from sqlalchemy import text as sql_text
+
+    with db.new_session() as session, session.begin():
+        name = session.execute(
+            sql_text("SELECT current_database()")).scalar()
+        assert name == TEST_DATABASE_NAME
+        session.execute(sql_text(
+            "TRUNCATE job_logs, job_attempts, jobs RESTART IDENTITY CASCADE"))
+    yield
