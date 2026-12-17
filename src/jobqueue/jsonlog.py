@@ -30,6 +30,7 @@ CONTEXT_FIELDS = (
     "attempt",
     "cycle",
     "worker_id",
+    "where",
     "duration_ms",
     "error_code",
     "status",

@@ -77,18 +77,19 @@ Check its status (poll a few times — the simulated work takes 1–3 s):
 curl -s "http://localhost:8000/api/v1/jobs/$JOB_ID"
 ```
 
-Scheduled job — **replace `scheduled_at` with a date in the future**; a past
-or omitted time runs as soon as a worker is free. Shown with an idempotency
-key
-(resubmitting the same key returns the original job with `200`, creating
-nothing):
+Scheduled job — `scheduled_at` must be in the future (a past or omitted time
+runs as soon as a worker is free); the command below computes a time one hour
+ahead (GNU `date`; on macOS use `date -u -v+1H ...`). Shown with an
+idempotency key (resubmitting the same key returns the original job with
+`200`, creating nothing):
 
 ```bash
+SCHEDULED_AT=$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%S+00:00)
 curl -s -X POST http://localhost:8000/api/v1/jobs \
   -H 'Content-Type: application/json' \
   -d '{"type": "report",
        "payload": {"report_name": "monthly-sales", "parameters": {"month": "2026-12"}},
-       "scheduled_at": "2026-12-25T08:00:00+00:00",
+       "scheduled_at": "'"$SCHEDULED_AT"'",
        "idempotency_key": "monthly-sales-2026-12"}'
 ```
 
@@ -201,6 +202,10 @@ attempt history preserved.
 | `background` | Publisher (reconciles PENDING → Redis), scheduler (due jobs → PENDING), reaper (expired leases → recovery) |
 | `migrate`    | Runs Alembic migrations; everything else starts after it succeeds |
 
+All services write structured JSON logs to stdout (one JSON object per line —
+`docker compose logs worker`); payload contents and credentials are never
+logged by construction.
+
 ### Project structure
 
 ```
@@ -213,6 +218,7 @@ src/jobqueue/
   background.py   Publisher, scheduler, reaper (supervised threads)
   handlers/       email, webhook, report, batch (pure functions + registry)
   config.py       All configuration (env vars, validation)
+  jsonlog.py      Structured JSON logging (stdlib; payloads never logged)
   models.py       SQLAlchemy models; constraints live in the database
 migrations/       Alembic (hand-written initial migration)
 tests/            unit/ (no infra), integration/ (isolated containers), e2e/

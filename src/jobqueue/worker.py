@@ -36,6 +36,10 @@ logger = setup_logging("worker", config.LOG_LEVEL)
 
 EXIT_OWNERSHIP_LOST = 3
 EXIT_TIMEOUT = 4
+# A transient database error during the final state write: the worker exits
+# in a controlled way (structured log, distinct code) and leaves the still-
+# leased job to expire and be recovered by the reaper — no retry machinery.
+EXIT_DB_ERROR = 5
 
 _shutdown = threading.Event()
 
@@ -152,6 +156,15 @@ def _fail(job_id, token, outcome: str, error: dict, on_fatal, log_ctx) -> str:
         on_fatal(EXIT_OWNERSHIP_LOST, "ownership_lost",
                  where="failure_write", **log_ctx)
         return "ownership_lost"
+    except Exception:
+        # Transient database failure at the final write: nothing was recorded,
+        # the lease is left to expire and the reaper recovers the job.
+        logger.error("final state write failed", exc_info=True,
+                     extra={"event": "final_write_error",
+                            "where": "failure_write", **log_ctx})
+        on_fatal(EXIT_DB_ERROR, "final_write_failed",
+                 where="failure_write", **log_ctx)
+        return "db_error"
     logger.warning("attempt failed", extra={
         "event": "attempt_failed", "status": routed["next_status"],
         "error_code": error.get("type"), **log_ctx})
@@ -240,6 +253,14 @@ def execute_claim(claim: dict, *, on_fatal=_fatal) -> str:
             on_fatal(EXIT_OWNERSHIP_LOST, "ownership_lost",
                      where="completion_write", **log_ctx)
             return "ownership_lost"
+        except Exception:
+            # Same policy as _fail: controlled exit, recovery via the reaper.
+            logger.error("final state write failed", exc_info=True,
+                         extra={"event": "final_write_error",
+                                "where": "completion_write", **log_ctx})
+            on_fatal(EXIT_DB_ERROR, "final_write_failed",
+                     where="completion_write", **log_ctx)
+            return "db_error"
         logger.info("job completed", extra={
             "event": "job_completed", "duration_ms": duration_ms, **log_ctx})
         return "completed"

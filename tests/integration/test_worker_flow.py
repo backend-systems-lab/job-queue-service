@@ -168,3 +168,25 @@ def test_late_success_is_converted_to_timeout():
     assert worker.execute_claim(claim, on_fatal=fatal) == "timeout"
     status, error = H.row(job_id, "status, error")
     assert status == "scheduled" and error["type"] == "timeout"
+
+
+def test_transient_db_error_at_final_write_exits_controlled(monkeypatch):
+    """A database blip at the completion write must NOT crash the worker with
+    a raw traceback: it logs structurally, exits with the distinct code, and
+    leaves the still-leased job untouched for the reaper to recover."""
+    from sqlalchemy.exc import OperationalError
+
+    def db_blip(*args, **kwargs):
+        raise OperationalError("UPDATE jobs ...", {}, Exception("db blip"))
+
+    job_id = H.submit()
+    claim = H.claim(job_id)
+    monkeypatch.setattr(worker.lifecycle, "complete_job", db_blip)
+
+    fatal = FatalRecorder()
+    assert worker.execute_claim(claim, on_fatal=fatal) == "db_error"
+    assert (worker.EXIT_DB_ERROR, "final_write_failed") in fatal.calls
+    # No state transition happened — the job is exactly as recovery expects.
+    status, token, result = H.row(job_id, "status, lease_token, result")
+    assert status == "processing" and token == claim["lease_token"]
+    assert result is None
