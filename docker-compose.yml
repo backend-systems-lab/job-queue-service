@@ -63,6 +63,43 @@ services:
     networks: [backend]
     restart: always
 
+  worker:
+    build: .
+    image: job-queue-service:local
+    # Exec-form command (no shell as PID 1), so SIGTERM reaches Python and
+    # graceful shutdown works.  Scaled by replicas — no fixed container names.
+    command: ["python", "-m", "jobqueue.worker"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://jobqueue:jobqueue@postgres:5432/jobqueue
+      REDIS_URL: redis://redis:6379/0
+    deploy:
+      replicas: 3
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      # redis is deliberately NOT a startup gate (same policy as the api).
+    networks: [backend]
+    restart: always
+    # Graceful-shutdown allowance: the current job may finish (not guaranteed).
+    stop_grace_period: 330s
+
+  background:
+    build: .
+    image: job-queue-service:local
+    command: ["python", "-m", "jobqueue.background"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://jobqueue:jobqueue@postgres:5432/jobqueue
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    networks: [backend]
+    restart: always
+
   # ----- test profile: fully isolated instances + runner ---------------------
   # Own network, own stores; the application's volume and Redis are
   # unreachable from here.  `docker compose run --rm test` enables the profile

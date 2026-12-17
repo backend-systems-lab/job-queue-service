@@ -18,7 +18,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import InterfaceError, OperationalError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from jobqueue import config, db, lifecycle, schemas
+from jobqueue import config, db, lifecycle, queue, schemas
 from jobqueue.jsonlog import setup_logging
 
 config.validate()  # fail-closed: an invalid configuration stops the service
@@ -256,13 +256,15 @@ def health():
                      extra={"event": "health_db_unreachable"})
         return _error_response(503, "database unreachable")
 
-    redis_state = "ok"
+    redis_state, ready_set_size = "ok", None
     try:
         client = redis_lib.Redis.from_url(config.REDIS_URL,
                                           socket_connect_timeout=1,
                                           socket_timeout=1)
         try:
             client.ping()
+            # Health READS queue statistics; it never adds or removes members.
+            ready_set_size = int(client.zcard(queue.READY_SET))
         finally:
             client.close()
     except Exception:
@@ -274,6 +276,7 @@ def health():
         "database": "ok",
         "redis": redis_state,
         "queue": {
+            "ready_set_size": ready_set_size,
             "status_counts": {s: counts.get(s, 0)
                               for s in ("pending", "scheduled", "processing",
                                         "completed", "failed", "cancelled")},
