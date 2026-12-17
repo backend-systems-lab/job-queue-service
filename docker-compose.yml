@@ -41,6 +41,28 @@ services:
     networks: [backend]
     restart: "no"
 
+  api:
+    build: .
+    image: job-queue-service:local
+    command: ["uvicorn", "jobqueue.api:app", "--host", "0.0.0.0",
+              "--port", "8000", "--limit-concurrency", "100"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://jobqueue:jobqueue@postgres:5432/jobqueue
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      # localhost only, by design; override the host port with API_PORT if
+      # 8000 is taken on your machine (API_PORT=18000 docker compose up -d api)
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      # redis is deliberately NOT a startup gate: the API starts degraded and
+      # recovers at runtime (startup dependencies != runtime recovery).
+    networks: [backend]
+    restart: always
+
   # ----- test profile: fully isolated instances + runner ---------------------
   # Own network, own stores; the application's volume and Redis are
   # unreachable from here.  `docker compose run --rm test` enables the profile
