@@ -263,6 +263,58 @@ def list_jobs(session: Session, *, status: str | None, job_type: str | None,
     return total, items
 
 
+# --- Maintenance transitions (scheduler / reaper, one row per transaction) ---
+
+
+def promote_job_if_due(session: Session, *, job_id) -> bool:
+    """SCHEDULED -> PENDING when due: fresh ready_sequence, scheduled_at
+    retained (it stays the job's "latest not-before" timestamp).
+
+    Per-row and SKIP LOCKED: a row someone else holds is simply not ours this
+    tick.  Returns True when the promotion happened.
+    """
+    job = session.execute(
+        select(Job).where(Job.id == job_id, Job.status == "scheduled")
+        .with_for_update(skip_locked=True)
+    ).scalar_one_or_none()
+    if job is None:
+        return False
+    now = db_now(session)  # fresh clock after the row lock
+    if job.scheduled_at > now:
+        return False  # not due after all (clock re-check under the lock)
+    job.status = "pending"
+    job.ready_sequence = next_ready_sequence(session)
+    job.updated_at = now
+    session.add(JobLog(job_id=job.id, level="info", message="job promoted",
+                       metadata_={"scheduled_at": job.scheduled_at.isoformat()}))
+    return True
+
+
+def recover_job_if_expired(session: Session, *, job_id) -> dict[str, Any] | None:
+    """Reaper recovery: a PROCESSING job whose lease has expired.
+
+    The complementary strict boundary to the worker predicate: workers write
+    while lease_expires_at > now; recovery acts once lease_expires_at <= now —
+    no instant satisfies both.  Routes through the shared failure core with
+    outcome='worker_lost' (attempt closed, lease cleared, then backoff retry
+    while the persisted budget allows, FAILED after).  Returns the routing
+    dict, or None when there was nothing to recover.
+    """
+    job = session.execute(
+        select(Job).where(Job.id == job_id, Job.status == "processing")
+        .with_for_update(skip_locked=True)
+    ).scalar_one_or_none()
+    if job is None:
+        return None
+    now = db_now(session)  # fresh clock after the row lock
+    if job.lease_expires_at > now:
+        return None  # the worker is still alive and renewing
+    return _finish_failed_attempt(
+        session, job, now, outcome="worker_lost",
+        error={"type": "worker_lost",
+               "message": "lease expired; worker presumed dead"})
+
+
 # --- Worker-side transitions -------------------------------------------------
 
 

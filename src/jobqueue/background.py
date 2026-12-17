@@ -1,11 +1,18 @@
-"""Background maintenance service: one process, independent supervised threads.
+"""Background maintenance service: one process, three supervised threads.
 
-This step runs the **publisher/reconciler**; the scheduler and reaper threads
-join in step 8.  Each thread owns its resources per iteration (fresh, short
-database sessions), logs and backs off on errors instead of dying, and exits
-on the shared shutdown event.  Running two instances by accident stays
-correct: publication is ZADD NX and every claim re-validates against
-PostgreSQL — the duplicate instance only wastes scans.
+1. **Publisher/reconciler** — re-asserts PENDING rows into the Redis ready
+   set (bounded traversal, ZADD NX).
+2. **Scheduler** — promotes due SCHEDULED jobs to PENDING (one row per
+   transaction, SKIP LOCKED).
+3. **Reaper** — recovers PROCESSING jobs whose lease expired (same per-row
+   pattern, through the shared failure transition).
+
+Each thread owns its resources per iteration (fresh, short database
+sessions), logs and backs off on errors instead of dying, and exits on the
+shared shutdown event.  Running two instances by accident stays correct:
+publication is ZADD NX, promotion/recovery are guarded per-row transactions,
+and every claim re-validates against PostgreSQL — the duplicate instance only
+wastes scans.
 """
 
 import signal
@@ -14,7 +21,7 @@ import threading
 
 from sqlalchemy import text
 
-from jobqueue import config, db, queue
+from jobqueue import config, db, lifecycle, queue
 from jobqueue.jsonlog import setup_logging
 
 logger = setup_logging("background", config.LOG_LEVEL)
@@ -57,6 +64,70 @@ def publisher_tick(client) -> int:
     return added
 
 
+def _scan_candidates(sql: str) -> list:
+    """A plain, bounded, unlocked candidate scan (ids only); each candidate is
+    then handled in its own short transaction, so a bad row fails alone.
+
+    Honest limit: the scan always takes the first BATCH_SCAN_LIMIT rows in
+    order, so if an entire batch consists of repeatedly locked or corrupted
+    rows, later candidates wait — starvation is unlikely, not impossible.
+    Fairer scanning (e.g. a rotating cursor) is a documented production
+    enhancement, deliberately not implemented here."""
+    with db.new_session() as session:
+        return [row[0] for row in session.execute(
+            text(sql), {"batch": config.BATCH_SCAN_LIMIT}).all()]
+
+
+def scheduler_tick() -> int:
+    """Promote due SCHEDULED jobs, oldest due first.  Returns promotions."""
+    due = _scan_candidates(
+        "SELECT id FROM jobs WHERE status = 'scheduled' "
+        "AND scheduled_at <= clock_timestamp() "
+        "ORDER BY scheduled_at ASC, id ASC LIMIT :batch")
+    promoted = 0
+    for job_id in due:
+        if _shutdown.is_set():
+            break
+        try:
+            with db.new_session() as session, session.begin():
+                if lifecycle.promote_job_if_due(session, job_id=job_id):
+                    promoted += 1
+        except Exception:
+            logger.error("promotion failed", exc_info=True,
+                         extra={"event": "scheduler_row_error",
+                                "job_id": str(job_id)})
+    return promoted
+
+
+def reaper_tick() -> int:
+    """Recover PROCESSING jobs with expired leases.  Returns recoveries."""
+    expired = _scan_candidates(
+        "SELECT id FROM jobs WHERE status = 'processing' "
+        "AND lease_expires_at <= clock_timestamp() "
+        "ORDER BY lease_expires_at ASC, id ASC LIMIT :batch")
+    recovered = 0
+    for job_id in expired:
+        if _shutdown.is_set():
+            break
+        try:
+            with db.new_session() as session, session.begin():
+                routed = lifecycle.recover_job_if_expired(session,
+                                                          job_id=job_id)
+            if routed is not None:
+                recovered += 1
+                logger.warning("expired lease recovered", extra={
+                    "event": "lease_recovered", "job_id": str(job_id),
+                    "status": routed["next_status"]})
+        except Exception:
+            # e.g. inconsistent attempt history: that row rolls back alone,
+            # is reported, and the scan moves on (it will retry every tick —
+            # a documented limitation, visible in the logs).
+            logger.error("recovery failed", exc_info=True,
+                         extra={"event": "reaper_row_error",
+                                "job_id": str(job_id)})
+    return recovered
+
+
 def run_loop(name: str, interval: float, tick) -> None:
     """Generic supervised loop: run the tick, log failures with capped
     exponential backoff, never die, stop on shutdown."""
@@ -86,7 +157,12 @@ def main() -> int:
         threading.Thread(name="publisher", target=run_loop,
                          args=("publisher", config.PUBLISH_INTERVAL_SECONDS,
                                lambda: publisher_tick(client))),
-        # step 8: scheduler and reaper threads join here
+        threading.Thread(name="scheduler", target=run_loop,
+                         args=("scheduler", config.SCHEDULER_INTERVAL_SECONDS,
+                               scheduler_tick)),
+        threading.Thread(name="reaper", target=run_loop,
+                         args=("reaper", config.REAPER_INTERVAL_SECONDS,
+                               reaper_tick)),
     ]
     for thread in threads:
         thread.start()
