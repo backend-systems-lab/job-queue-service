@@ -19,7 +19,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -157,6 +157,110 @@ def get_job(session: Session, job_id) -> dict[str, Any] | None:
     """The public view of one job, or None if it does not exist."""
     job = session.get(Job, job_id)
     return None if job is None else job_view(job)
+
+
+# --- API-side transitions and queries ----------------------------------------
+
+#: Exactly the JobSummary columns — the list endpoint never retrieves
+#: payload/result/error from PostgreSQL at all.
+_SUMMARY_COLUMNS = (
+    Job.id, Job.type, Job.status, Job.priority, Job.progress,
+    Job.attempt_count, Job.max_attempts, Job.manual_retry_count,
+    Job.scheduled_at, Job.created_at, Job.started_at, Job.completed_at,
+)
+
+
+def cancel_job(session: Session, *, job_id) -> tuple[str, dict[str, Any] | None]:
+    """PENDING/SCHEDULED -> CANCELLED under the row lock.
+
+    Returns (outcome, view): 'cancelled', 'already_cancelled' (idempotent
+    repeat), 'not_found', or 'conflict' (any other state).  A cancelled
+    pending job may still have a queue member in Redis — it self-rejects at
+    the claim's status guard.
+    """
+    job, now = _locked_job(session, job_id)
+    if job is None:
+        return "not_found", None
+    if job.status == "cancelled":
+        return "already_cancelled", job_view(job)
+    if job.status not in ("pending", "scheduled"):
+        return "conflict", job_view(job)
+    job.status = "cancelled"
+    job.completed_at = now
+    job.updated_at = now
+    session.add(JobLog(job_id=job.id, level="info", message="job cancelled"))
+    return "cancelled", job_view(job)
+
+
+def manual_retry(session: Session, *, job_id) -> tuple[str, dict[str, Any] | None]:
+    """FAILED -> PENDING: a fresh retry cycle requested by the operator.
+
+    Returns (outcome, view): 'retried', 'not_found', 'conflict' (not FAILED —
+    this is also what the loser of two concurrent retries sees after the row
+    lock serializes them), or 'exhausted' (the configured manual-retry cap).
+
+    Resets the cycle-specific fields — attempt count, progress, error, result,
+    started/completed/scheduled timestamps — and allocates a fresh
+    ready_sequence; the job id and the full attempt history are preserved
+    (the new cycle number keeps attempt rows unique).
+    """
+    job, now = _locked_job(session, job_id)
+    if job is None:
+        return "not_found", None
+    if job.status != "failed":
+        return "conflict", job_view(job)
+    if job.manual_retry_count >= config.MAX_MANUAL_RETRIES:
+        return "exhausted", job_view(job)
+    job.manual_retry_count += 1
+    job.attempt_count = 0
+    job.progress = 0
+    job.error = None
+    job.result = None
+    job.started_at = None
+    job.completed_at = None
+    job.scheduled_at = None
+    job.status = "pending"
+    job.ready_sequence = next_ready_sequence(session)
+    job.updated_at = now
+    session.add(JobLog(job_id=job.id, level="info",
+                       message="manual retry requested",
+                       metadata_={"cycle": job.manual_retry_count}))
+    return "retried", job_view(job)
+
+
+def list_jobs(session: Session, *, status: str | None, job_type: str | None,
+              limit: int, offset: int) -> tuple[int, list[dict[str, Any]]]:
+    """Summaries with optional single-value filters, newest first.
+
+    Stable order (created_at DESC, id DESC) resolves timestamp ties; offset
+    pagination can still drift under concurrent inserts (documented).
+    """
+    filters = []
+    if status is not None:
+        filters.append(Job.status == status)
+    if job_type is not None:
+        filters.append(Job.type == job_type)
+    total = session.execute(
+        select(func.count()).select_from(Job).where(*filters)).scalar()
+    rows = session.execute(
+        select(*_SUMMARY_COLUMNS).where(*filters)
+        .order_by(Job.created_at.desc(), Job.id.desc())
+        .limit(limit).offset(offset)).all()
+    items = [{
+        "job_id": str(row.id),
+        "type": row.type,
+        "status": row.status,
+        "priority": row.priority,
+        "progress": row.progress,
+        "attempt_count": row.attempt_count,
+        "max_attempts": row.max_attempts,
+        "manual_retry_count": row.manual_retry_count,
+        "scheduled_at": row.scheduled_at,
+        "created_at": row.created_at,
+        "started_at": row.started_at,
+        "completed_at": row.completed_at,
+    } for row in rows]
+    return total, items
 
 
 # --- Worker-side transitions -------------------------------------------------

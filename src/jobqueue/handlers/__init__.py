@@ -40,10 +40,12 @@ class JobContext:
 
 
 # Imported after the names above exist (the submodules import them from here).
-from jobqueue.handlers import email, webhook  # noqa: E402
+from jobqueue.handlers import batch, email, report, webhook  # noqa: E402
 
-#: type -> handler function registry (report and batch join in step 7).
+#: type -> handler function registry.
 HANDLERS = {
     "email": email.handle,
     "webhook": webhook.handle,
+    "report": report.handle,
+    "batch": batch.handle,
 }

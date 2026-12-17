@@ -1,4 +1,4 @@
-"""The API service: submit, get, health (list/cancel/retry arrive later).
+"""The API service: submit, get, list, cancel, manual retry, health.
 
 Controllers stay thin: validate -> lifecycle.* -> HTTP mapping.  All error
 responses use one envelope: {"error": {"code", "message", "details"}}.
@@ -11,7 +11,7 @@ import uuid
 
 import redis as redis_lib
 from pydantic import ValidationError
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
@@ -20,6 +20,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from jobqueue import config, db, lifecycle, queue, schemas
 from jobqueue.jsonlog import setup_logging
+from jobqueue.models import JOB_STATUSES, JOB_TYPES
 
 config.validate()  # fail-closed: an invalid configuration stops the service
 logger = setup_logging("api", config.LOG_LEVEL)
@@ -223,12 +224,68 @@ def submit_job(body: schemas.JobSubmitRequest, response: Response):
     return view
 
 
+@fastapi_app.get("/api/v1/jobs", response_model=schemas.JobListResponse)
+def list_jobs(status: str | None = None,
+              type: str | None = None,  # noqa: A002 — the public query param
+              limit: int = Query(default=None, ge=1),
+              offset: int = Query(default=0, ge=0)):
+    if limit is None:
+        limit = config.PAGE_SIZE_DEFAULT
+    if limit > config.PAGE_SIZE_MAX:
+        return _error_response(
+            422, f"limit exceeds the maximum of {config.PAGE_SIZE_MAX}")
+    if status is not None and status not in JOB_STATUSES:
+        return _error_response(422, "invalid status filter")
+    if type is not None and type not in JOB_TYPES:
+        return _error_response(422, "invalid type filter")
+    with db.new_session() as session:
+        total, items = lifecycle.list_jobs(session, status=status,
+                                           job_type=type, limit=limit,
+                                           offset=offset)
+    return {"total": total, "items": items}
+
+
 @fastapi_app.get("/api/v1/jobs/{job_id}", response_model=schemas.JobDetails)
 def get_job(job_id: uuid.UUID):
     with db.new_session() as session:
         view = lifecycle.get_job(session, job_id)
     if view is None:
         return _error_response(404, "job not found")
+    return view
+
+
+@fastapi_app.post("/api/v1/jobs/{job_id}/cancel",
+                  response_model=schemas.JobDetails)
+def cancel_job(job_id: uuid.UUID):
+    with db.new_session() as session, session.begin():
+        outcome, view = lifecycle.cancel_job(session, job_id=job_id)
+    if outcome == "not_found":
+        return _error_response(404, "job not found")
+    if outcome == "conflict":
+        return _error_response(
+            409, f"job in status '{view['status']}' cannot be cancelled")
+    # 'cancelled' and the idempotent 'already_cancelled' repeat both answer 200.
+    logger.info("job cancelled", extra={"event": "cancelled",
+                                        "job_id": view["job_id"],
+                                        "status": view["status"]})
+    return view
+
+
+@fastapi_app.post("/api/v1/jobs/{job_id}/retry", status_code=202,
+                  response_model=schemas.JobDetails)
+def retry_job(job_id: uuid.UUID):
+    with db.new_session() as session, session.begin():
+        outcome, view = lifecycle.manual_retry(session, job_id=job_id)
+    if outcome == "not_found":
+        return _error_response(404, "job not found")
+    if outcome == "conflict":
+        return _error_response(409, "only failed jobs can be retried")
+    if outcome == "exhausted":
+        return _error_response(
+            409, f"manual retry limit of {config.MAX_MANUAL_RETRIES} reached")
+    logger.info("manual retry requested",
+                extra={"event": "manual_retry", "job_id": view["job_id"],
+                       "cycle": view["manual_retry_count"]})
     return view
 
 

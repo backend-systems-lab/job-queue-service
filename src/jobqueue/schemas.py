@@ -165,7 +165,9 @@ class ErrorEnvelope(BaseModel):
 # Anything outside this set is user-supplied (e.g. an unknown field name) and
 # is masked in error details.
 KNOWN_FIELD_NAMES: frozenset[str] = frozenset(
-    {"body", "query", "path", "payload"}
+    {"body", "query", "path", "payload",
+     # list/path parameters
+     "job_id", "status", "limit", "offset"}
     | set(JobSubmitRequest.model_fields)
     | {name for schema in SCHEMAS.values() for name in schema.model_fields}
 )

@@ -23,8 +23,10 @@ def _ctx(attempt_no=1, decider=None):
                       webhook_decider=decider)
 
 
-def test_registry_covers_current_types():
-    assert set(HANDLERS) == {"email", "webhook"}
+def test_registry_contains_email_and_webhook():
+    # The full registry-vs-schemas assertion lives in
+    # test_handlers_report_batch.py; this file owns the two handlers below.
+    assert {"email", "webhook"} <= set(HANDLERS)
 
 
 def test_email_returns_mock_message_id_without_echoing_payload():
