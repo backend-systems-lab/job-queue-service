@@ -1,0 +1,105 @@
+name: job-queue-service
+
+services:
+  # ----- application infrastructure ------------------------------------------
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: jobqueue
+      POSTGRES_PASSWORD: jobqueue
+      POSTGRES_DB: jobqueue
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U jobqueue -d jobqueue"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  redis:
+    image: redis:7
+    # Deliberately ephemeral: no AOF, no RDB snapshots, never evict.
+    command: ["redis-server", "--appendonly", "no", "--save", "",
+              "--maxmemory-policy", "noeviction"]
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  migrate:
+    build: .
+    image: job-queue-service:local
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://jobqueue:jobqueue@postgres:5432/jobqueue
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [backend]
+    restart: "no"
+
+  # ----- test profile: fully isolated instances + runner ---------------------
+  # Own network, own stores; the application's volume and Redis are
+  # unreachable from here.  `docker compose run --rm test` enables the profile
+  # automatically.
+  postgres-test:
+    profiles: [test]
+    image: postgres:16
+    environment:
+      POSTGRES_USER: jobqueue_test
+      POSTGRES_PASSWORD: jobqueue_test
+      POSTGRES_DB: jobqueue_test
+    tmpfs:
+      - /var/lib/postgresql/data   # ephemeral by design — never a named volume
+    networks: [test]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U jobqueue_test -d jobqueue_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  redis-test:
+    profiles: [test]
+    image: redis:7
+    command: ["redis-server", "--appendonly", "no", "--save", "",
+              "--maxmemory-policy", "noeviction"]
+    networks: [test]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  test:
+    profiles: [test]
+    build: .
+    image: job-queue-service:local
+    command: ["pytest", "-v", "--color=yes"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://jobqueue_test:jobqueue_test@postgres-test:5432/jobqueue_test
+      REDIS_URL: redis://redis-test:6379/0
+      RUN_INTEGRATION: "1"
+      # Compressed timers (identical code paths, seconds instead of minutes);
+      # the pair 6/1 satisfies the renew < lease/3 validation rule.
+      LEASE_SECONDS: "6"
+      LEASE_RENEW_SECONDS: "1"
+      BACKOFF_BASE_SECONDS: "1"
+      REAPER_INTERVAL_SECONDS: "1"
+      PUBLISH_INTERVAL_SECONDS: "0.2"
+      SCHEDULER_INTERVAL_SECONDS: "0.2"
+    depends_on:
+      postgres-test:
+        condition: service_healthy
+      redis-test:
+        condition: service_healthy
+    networks: [test]
+
+networks:
+  backend: {}
+  test: {}
+
+volumes:
+  postgres-data:
