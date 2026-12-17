@@ -1,0 +1,18 @@
+# VCS
+.git/
+.gitignore
+
+# Local configuration — never bake real settings into an image
+.env
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+.venv/
+venv/
+
+# IDE / editor
+.idea/
+.vscode/
