@@ -1,5 +1,17 @@
 name: job-queue-service
 
+# Shared environment for the e2e profile: a full stack wired to the ISOLATED
+# test stores with compressed timers.  Used only by tests/e2e (host-side).
+x-e2e-environment: &e2e-env
+  DATABASE_URL: postgresql+psycopg://jobqueue_test:jobqueue_test@postgres-test:5432/jobqueue_test
+  REDIS_URL: redis://redis-test:6379/0
+  LEASE_SECONDS: "6"
+  LEASE_RENEW_SECONDS: "1"
+  BACKOFF_BASE_SECONDS: "1"
+  REAPER_INTERVAL_SECONDS: "1"
+  PUBLISH_INTERVAL_SECONDS: "0.2"
+  SCHEDULER_INTERVAL_SECONDS: "0.2"
+
 services:
   # ----- application infrastructure ------------------------------------------
   postgres:
@@ -155,6 +167,68 @@ services:
       redis-test:
         condition: service_healthy
     networks: [test]
+
+  # ----- e2e profile: a real stack on the isolated test stores ---------------
+  # The regular application services above are never touched by E2E runs.
+  migrate-e2e:
+    profiles: [e2e]
+    build: .
+    image: job-queue-service:local
+    command: ["alembic", "upgrade", "head"]
+    environment: *e2e-env
+    depends_on:
+      postgres-test:
+        condition: service_healthy
+    networks: [test]
+    restart: "no"
+
+  api-e2e:
+    profiles: [e2e]
+    build: .
+    image: job-queue-service:local
+    command: ["uvicorn", "jobqueue.api:app", "--host", "0.0.0.0",
+              "--port", "8000", "--limit-concurrency", "100"]
+    environment: *e2e-env
+    ports:
+      - "127.0.0.1:${E2E_API_PORT:-18100}:8000"
+    depends_on:
+      migrate-e2e:
+        condition: service_completed_successfully
+      postgres-test:
+        condition: service_healthy
+    networks: [test]
+    restart: always
+
+  worker-e2e:
+    profiles: [e2e]
+    build: .
+    image: job-queue-service:local
+    command: ["python", "-m", "jobqueue.worker"]
+    environment: *e2e-env
+    deploy:
+      replicas: 3
+    depends_on:
+      migrate-e2e:
+        condition: service_completed_successfully
+      postgres-test:
+        condition: service_healthy
+    networks: [test]
+    restart: always
+    stop_grace_period: 45s
+
+  background-e2e:
+    profiles: [e2e]
+    build: .
+    image: job-queue-service:local
+    command: ["python", "-m", "jobqueue.background"]
+    environment: *e2e-env
+    depends_on:
+      migrate-e2e:
+        condition: service_completed_successfully
+      postgres-test:
+        condition: service_healthy
+    networks: [test]
+    restart: always
 
 networks:
   backend: {}
