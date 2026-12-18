@@ -79,8 +79,8 @@ def test_poisoned_row_does_not_block_other_recoveries():
 
 
 def test_real_recovery_reclaim_fences_the_dead_worker():
-    """The crash-recovery story with the real reaper (supersedes the SQL
-    simulation used by the step-5 fencing tests)."""
+    """The crash-recovery story with the real reaper (the fencing tests in
+    test_fencing.py use a direct SQL simulation instead)."""
     job_id = H.submit()
     claim_a = H.claim(job_id, worker_id="worker-a")
     H.expire_lease(job_id)

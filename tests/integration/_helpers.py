@@ -46,7 +46,7 @@ def claim(job_id, worker_id="worker-1", lease_token=None, seq=None):
 
 
 def promote(job_id) -> int:
-    """Simulate the step-8 scheduler: a due SCHEDULED job becomes PENDING with
+    """Simulate the scheduler: a due SCHEDULED job becomes PENDING with
     a fresh ready_sequence (scheduled_at retained).  The scheduler only fires
     once the job is due, so a still-future scheduled_at is first rewound into
     the past — simulating the wait without sleeping."""

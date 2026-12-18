@@ -16,9 +16,11 @@ def _clean(clean_db):
 
 
 def _simulate_reaper_recovery(job_id):
-    """What the step-8 reaper will do for an expired lease: close the open
-    attempt as worker_lost and return the job to PENDING with a fresh
-    ready_sequence (simulated directly until the reaper exists)."""
+    """What the reaper does for an expired lease, written directly in SQL so
+    these tests exercise fencing without the background service: close the
+    open attempt as worker_lost and return the job to PENDING with a fresh
+    ready_sequence.  (test_reaper.py covers the same story with the real
+    reaper.)"""
     with db.new_session() as session, session.begin():
         seq = lifecycle.next_ready_sequence(session)
         session.execute(text(

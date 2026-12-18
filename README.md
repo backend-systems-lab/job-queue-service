@@ -53,8 +53,8 @@ as `docker compose run --rm test` — both use the isolated test stores.
 RUN_E2E=1 pytest tests/e2e -v
 ```
 
-Current results: 80 unit + 99 integration tests (`docker compose run --rm
-test` → 179 passed), 5 end-to-end tests (5 passed).
+Current results: 80 unit + 100 integration tests (`docker compose run --rm
+test` → 180 passed), 5 end-to-end tests (5 passed).
 
 ## Submitting a test job (examples)
 

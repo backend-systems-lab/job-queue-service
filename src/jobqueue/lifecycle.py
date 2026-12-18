@@ -504,7 +504,7 @@ def _finish_failed_attempt(session: Session, job: Job, now: datetime, *,
                            outcome: str, error: dict[str, Any] | None,
                            ) -> dict[str, Any]:
     """Close the current attempt and route the job (the shared core; the
-    step-8 reaper reuses it with its expired-lease predicate and
+    reaper reuses it with its expired-lease predicate and
     outcome='worker_lost').  Rides the caller's transaction."""
     attempt = _open_attempt(session, job)
     attempt.finished_at = now
